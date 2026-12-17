@@ -2,7 +2,7 @@
 
 Comment on a snapshot of any Tern block (an agent's reply, a file, a web page, a terminal), then send the edit comments to an agent on demand or in batches. Questions go to Carly and her answer is saved in the comment's thread. To-dos become cards on a Markdown board.
 
-**Status: prototype.** Written on Windows 11 with Tern 0.8.3. It works, but it fights the plugin API in several places (see [Limits](#limits)); the point of publishing it is to show the workflow, and to ask for it as a built-in Tern feature: <https://github.com/stencil-hq/tern-sdk/issues/51>.
+**0.2.0 targets Tern 0.9.58.** This remains a Luau window plugin, not a sidecar. Built-in feature request: <https://github.com/stencil-hq/tern-sdk/issues/51>.
 
 ## Why
 
@@ -14,48 +14,52 @@ Agents produce a lot of text, and most of it is not mine to rewrite wholesale: a
 tern plugin install github.com/hyper-stition/tern-annotate
 ```
 
-Then reload plugins. Give it about half a minute: modules are compiled one per timer tick after startup, and commands say "Annotate is still starting" until they are ready.
+For a local checkout, use `tern plugin link .` instead. Run `tern plugin reload annotate` to reload just this plugin. Commands are available when the plugin loads; no startup timer or window interaction is required.
 
 ## Use
 
 | Command | Chord | Does |
 | --- | --- | --- |
 | Annotate this block… | `ctrl+alt+a` | Opens (or refreshes) the review of the focused block, docked beside it |
-| Annotate copied text… | `ctrl+alt+g` | Highlight text, copy it (Ctrl+C), run this, paste it (Ctrl+V) into the prompt: the comment is on exactly that passage |
+| Annotate copied text… | `ctrl+alt+y` | Uses the focused block’s selection when available, otherwise prompts for pasted text |
 | Open annotation review… | | Reopens a review (they persist) |
 | Send pending annotation comments | | Sends the open edit comments to an agent |
 | Copy annotations as Markdown… | | Exports a review |
 | Delete an annotation review… | | Removes a review and its files |
-| Add to-do… | `ctrl+alt+t` | Adds a card to the to-do board |
+| Add to-do… | `ctrl+alt+n` | Adds a card to the to-do board |
 | Open general to-do (floating) | `ctrl+alt+b` | Floats the board |
 
 In a review panel, click a paragraph to comment on it, or right-click it for *Request edit / Ask question / Add note / Add todo*. Click a comment to reply, resolve, send it, make it a to-do, or delete it. The panel's buttons cycle the send mode (manual, immediately, batched), refresh the review from its source, page through long sources, and copy Markdown.
 
 Comment text is one line (Tern's prompt is single-line); use replies for more.
 
-Sources: agent chats are read from the omp transcript; files from their live buffer; web pages by fetching the page's address and converting the HTML to text (no JavaScript runs, so script-only pages come up empty; use *Annotate copied text* there); everything else from the block's text. Sources are cut to 60,000 characters.
+The panel labels the capture method. Agent chats prefer the native transcript, then the rendered surface, then terminal scrollback. Local files use the live document, including unsaved edits. Remote files use the pane’s bounded buffer, never a matching path on the window machine. Pages prefer DOM text. If unavailable, Annotate may **fetch the URL again** or read a local `file:///` page on the local host; static HTML does not run scripts. Use copied text for hidden or script-only pages. Empty captures leave existing reviews intact.
 
-To-dos go to `~/general-todo.md` by default (any Tern board file; set the `general_board` key in the plugin's `kv.json` to change it).
+Snapshots take up to 60,000 UTF-8 bytes of source text; copied passages take 20,000. The panel previews long passages and recent replies. Copy MD includes complete comment threads. Refresh uses quotes, roles and surrounding text to distinguish repeats. Ambiguous or missing passages are detached, excluded from Send, and listed after the attached paragraphs. A changed quote is not evidence that an agent made an edit.
 
-States: `open`, `asking`, `answered`, `sent`, `applied`, `resolved`, `filed`. A sent edit becomes `applied` when its agent finishes. *Refresh* re-attaches comments to the new text by unit id, then by quote.
+## Sending and recovery
+
+- Manual sends use an idle agent in the source session. Automatic sends require a known target. Batch mode checks once a minute for three pending edits or two minutes of inactivity. A prompt contains at most 32 whole edits and 96,000 bytes; remaining edits stay open.
+- `open` edits are drafts. `queued` records the intent to send before calling Tern. `sent` means Tern accepted the request. `applied` means the target reported a completed turn, **not** that the changes were independently verified. Review the result. Failed sends require a manual retry. If a reload interrupted submission, check the agent before retrying an `uncertain` edit. Tern does not provide a transaction spanning the agent and review store.
+- To-dos use the local `~/general-todo.md` board. Set `general_board` in the plugin’s `kv.json` to override it. Remote sessions can save to-do comments; open the review locally to file them. Leave the `annotation-…` card tag in place for retry detection. If the board read is truncated and the tag is not visible, filing stops rather than risk a duplicate.
+- The old `ctrl+alt+g` and `ctrl+alt+t` bindings conflict with Tern presets. Use the new chords or the command palette.
 
 ## Data
 
-`<state>/plugin-data/annotate/`: `artifacts/<id>.json` (comments), `artifacts/<id>.units.json` (the snapshot), `kv.json` (index). Changes are written 250 ms after they happen.
+Reviews are stored **on the window machine**, including snapshots from remote hosts. `<state>/plugin-data/annotate/kv.json` indexes the current metadata and snapshot slots in `artifacts/`. A submitted comment is saved immediately; navigation does not rewrite the snapshot. An unsubmitted prompt is not saved. Reviews stay until explicitly deleted. Avoid editing the same review simultaneously in multiple windows: Tern KV has no compare-and-swap.
 
-## Limits
+Back up the data folder before upgrading. Older reviews remain accessible in *Open annotation review…*. Refresh a legacy review from its original local session to associate it with the host and session before sending. Old plugin versions do not understand the new slot index.
 
-Found while building it; each one shaped the code.
+## Development
 
-- **Window hooks have a 50 ms budget and a trip disables the hook until reload.** Tern compiles every loaded chunk (`require` measured 15-29 ms per small module in my window, against 1.5-6 ms to compile the same source with `loadstring`), so the code is split into small modules, loaded with `loadstring`, one preload step per timer tick. Timers only run while the window draws, so startup can take 20-40 s. If the plugin's timers stop for minutes while Tern is in use, it reloads itself (at most every ten minutes).
-- **Starting a process costs about 41 ms** (`tern.process.run` of `cmd.exe`, measured), so the clipboard cannot be read from a command; *Annotate copied text* asks you to paste instead.
-- **Plugins cannot add to the built-in right-click menu** of a terminal, chat, file or browser block, and cannot read a selection. Right-click works inside the review panel only.
-- **`cx.browser` needs macOS or Linux** ("browser automation needs Tern on macOS or Linux"), hence the HTTP fetch for pages on Windows.
-- Reloading the plugin within 250 ms of a change loses that change.
+With Node 18+, Tern 0.9.58, Luau CLI 0.750 and luau-lsp 1.71.0 on `PATH`:
 
-## Layout
+```sh
+node tests/check.mjs
+node tests/check.mjs --bench
+```
 
-`window.luau` registers commands and handlers and preloads the modules. `core`, `anchor`, `prompts`, `html` are pure logic (plain Lua 5.4 compatible, no Tern API). `store`, `nodes`, `view`, `panel`, `sources`, `actions`, `flows`, `reviews`, `events`, `commands` use the window API. Keep the `require` graph acyclic: a cycle recurses until the budget trips.
+The first command checks the SHA-256 pin of `tern plugin types`, runs the Luau regressions and analyzes the plugin against the generated API. The runner documents the definition-file workarounds for this SDK. The benchmark compares against Git revision `26e50be` by default (pass another revision after `--bench`). It measures Luau work, not disk, rendering, network or model latency.
 
 ## License
 

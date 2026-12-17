@@ -1,5 +1,6 @@
 -- Commenting: pick a kind, write, reply.
 local core = require("./core")
+local store = require("./store")
 local nodes = require("./nodes")
 local KINDS = nodes.KINDS
 local panel = require("./panel")
@@ -10,14 +11,18 @@ local ask_question = actions.ask_question
 local file_todo = actions.file_todo
 
 local function create_comment(cx, a, u, kind, text, quote)
+	if not store.current(a) or core.unit_by_id(a, u.id) ~= u then
+		cx:toast("error", "Passage changed; select it again")
+		return
+	end
 	local c = core.new_comment(a, kind, text, u, os.time(), quote)
-	commit(cx, a)
-	if kind == "edit" and a.mode == "immediate" then
-		send_pending(cx, a)
-	elseif kind == "question" then
+	if kind == "question" then
 		ask_question(cx, a, c)
-	elseif kind == "todo" then
+	elseif kind == "todo" and cx.hosts:current().kind == "local" then
 		file_todo(cx, a, c)
+	elseif commit(cx, a) then
+		if kind == "edit" and a.mode == "immediate" then send_pending(cx, a)
+		elseif kind == "todo" then cx:toast("info", "To-do saved", "File it from a local session.") end
 	end
 end
 
@@ -40,25 +45,26 @@ end
 
 local function comment_flow(cx, a, c)
 	local items = { { label = "Reply", op = "reply" } }
-	if c.kind == "edit" and c.state == "open" then
-		table.insert(items, { label = "Send this comment now", op = "send" })
+	if c.state == "filing" or c.state == "queued" then return end
+	if c.kind == "edit" and not c.orphaned and (c.state == "open" or c.state == "failed" or c.state == "uncertain") then
+		table.insert(items, { label = if c.state == "open" then "Send this comment now" else "Retry send (check agent first)", op = "send" })
 	end
 	if c.kind == "question" then
 		table.insert(items, { label = "Ask again", op = "again" })
 	end
-	if c.kind ~= "todo" and c.state ~= "filed" then
+	if not c.card and c.state ~= "filed" and c.state ~= "sent" then
 		table.insert(items, { label = "Make it a to-do", op = "todo" })
 	end
 	table.insert(items, { label = if c.state == "resolved" then "Reopen" else "Resolve", op = "resolve" })
 	table.insert(items, { label = "Delete", op = "delete" })
 
 	cx:pick({ items = items, placeholder = "Comment", action = "do" }):next(function(item, _e, cx2)
-		if not item then
+		if not item or not store.current(a) or not table.find(a.comments, c) then
 			return
 		end
 		if item.op == "reply" then
 			cx2:prompt({ placeholder = "Your reply…", action = "reply" }):next(function(text, _e2, cx3)
-				if not text or core.trim(text) == "" then
+				if not text or core.trim(text) == "" or not store.current(a) or not table.find(a.comments, c) then
 					return
 				end
 				core.reply(c, "you", core.trim(text), os.time())

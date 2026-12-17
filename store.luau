@@ -1,206 +1,116 @@
--- Reviews on disk: one JSON file of comments per review, one of its snapshot units, and a small index in tern.kv.
---
--- Window hooks have a 50 ms budget and file writes are slow, so a change only
--- updates memory and marks the review dirty; one timer writes everything that is
--- dirty 250 ms later (`touch`, `flush`). Reads come from memory first.
+-- A KV index entry publishes a pair of completed files. Alternate slots so
+-- a crash while writing cannot corrupt the last published review. Never
+-- overwrite the snapshot just to add a comment. Legacy files use slot 0.
 local core = require("./core")
-
-local MAX_ARTIFACTS = 100
-
-local FLUSH_MS = 250
-
-local ART_DIR = tern.plugin.data .. "/artifacts"
-
-local arts = {} -- id -> artifact, in memory
-
-local index = nil
-
-local index_dirty = false
-
-local dirty = {} -- id -> { units = boolean }
-
-local flush_pending = false
+local dir = tern.plugin.data .. "/artifacts/"
+local arts = setmetatable({}, { __mode = "v" })
+local revisions = setmetatable({}, { __mode = "k" })
+local recent = {}
+local function cache(a, rev)
+	arts[a.id], revisions[a] = a, rev
+	table.insert(recent, a)
+	if #recent > 8 then table.remove(recent, 1) end
+end
 
 local function load_index()
-	if index == nil then
-		local v = tern.kv.get("index")
-		index = if type(v) == "table" then v else {}
-	end
-	return index
+	return tern.kv.get("index") or tern.json.array()
 end
 
-local function index_put(a)
+local function entry(idx, id)
+	for i, e in ipairs(idx) do
+		if e.id == id then return e, i end
+	end
+	return nil, #idx + 1
+end
+
+local function path(id, units, slot)
+	return dir .. id .. (if units then ".units" else "") .. (if slot == 1 then ".1" else "") .. ".json"
+end
+
+local function remember(a)
+	cache(a, -1)
+end
+
+local function current(a)
+	if arts[a.id] ~= a then return false end
+	local e = entry(load_index(), a.id)
+	return revisions[a] == (if e then e.rev or 0 else -1)
+end
+
+local function touch(a, units)
 	local idx = load_index()
+	local prev, i = entry(idx, a.id)
+	local rev = if prev then prev.rev or 0 else -1
+	if arts[a.id] ~= a or revisions[a] ~= rev then
+		error("This review was deleted or changed in another window. Reopen it before editing.")
+	end
 	local n = core.counts(a)
 	local e = {
-		id = a.id,
-		title = a.title,
-		ts = a.activity or a.created,
-		mode = a.mode,
-		pending = n.pending,
-		sent = n.sent,
-		applied = n.applied,
-		src_pane = a.src and a.src.pane,
-		src_kind = a.src and a.src.kind,
+		id = a.id, title = a.title, ts = a.activity or a.created, mode = a.mode,
+		pending = n.pending, sent = n.sent, applied = n.applied, target = a.target,
+		src_pane = a.src.pane, src_kind = a.src.kind, host = a.src.host, session = a.src.session,
+		path = a.src.path, rev = rev + 1, meta = if prev then 1 - (prev.meta or 0) else 0,
+		units = if prev then prev.units or 0 else 0,
 	}
-	index_dirty = true
-	for i, x in ipairs(idx) do
-		if x.id == a.id then
-			idx[i] = e
-			return
-		end
+	if not prev then tern.fs.mkdir(dir) end
+	if units or not prev or (prev.units == nil and not tern.fs.exists(path(a.id, true, 0))) then
+		if prev then e.units = 1 - e.units end
+		tern.fs.write(path(a.id, true, e.units), tern.json.encode(a.units))
 	end
-	table.insert(idx, e)
-	while #idx > MAX_ARTIFACTS do
-		local old = table.remove(idx, 1)
-		arts[old.id] = nil
-		dirty[old.id] = nil
-		pcall(tern.fs.remove, ART_DIR .. "/" .. old.id .. ".json")
-		pcall(tern.fs.remove, ART_DIR .. "/" .. old.id .. ".units.json")
-	end
-end
-
--- Comments and metadata live in <id>.json, the (large, rarely changing) units in
--- <id>.units.json, so saving a comment never rewrites the whole snapshot.
-local function save(a)
-	if not tern.fs.exists(ART_DIR) then
-		tern.fs.mkdir(ART_DIR)
-	end
-	local units = a.units
-	a.units = nil
-	local ok, text = pcall(tern.json.encode, a)
-	a.units = units
-	if not ok then
-		error(text)
-	end
-	tern.fs.write(ART_DIR .. "/" .. a.id .. ".json", text)
-end
-
-local function save_units(a)
-	if not tern.fs.exists(ART_DIR) then
-		tern.fs.mkdir(ART_DIR)
-	end
-	tern.fs.write(ART_DIR .. "/" .. a.id .. ".units.json", tern.json.encode(a.units))
-end
-
--- Writes everything that is dirty. Runs from the flush timer.
-local function flush()
-	local todo = dirty
-	dirty = {}
-	for id, d in pairs(todo) do
-		local a = arts[id]
-		if a then
-			save(a)
-			if d.units then
-				save_units(a)
-			end
-		end
-	end
-	if index_dirty then
-		index_dirty = false
-		tern.kv.set("index", load_index())
-	end
-end
-
-local function schedule_flush()
-	if flush_pending then
-		return
-	end
-	flush_pending = true
-	tern.timer(FLUSH_MS, function()
-		flush_pending = false
-		local ok, err = pcall(flush)
-		if not ok then
-			tern.log.warn("annotate: save failed: " .. tostring(err))
-		end
-	end)
-end
-
--- A review changed: update the index now, write the files soon. `units` also
--- rewrites the snapshot file (after a capture or a refresh).
-local function touch(a, units)
-	local d = dirty[a.id] or { units = false }
-	d.units = d.units or units == true
-	dirty[a.id] = d
-	index_put(a)
-	schedule_flush()
+	local meta = table.clone(a)
+	meta.units = nil
+	tern.fs.write(path(a.id, false, e.meta), tern.json.encode(meta))
+	idx[i] = e
+	tern.kv.set("index", idx)
+	revisions[a] = e.rev
 end
 
 local function load(id)
-	if arts[id] then
-		return arts[id]
-	end
-	local path = ART_DIR .. "/" .. id .. ".json"
-	if not tern.fs.exists(path) then
-		return nil
-	end
+	if type(id) ~= "string" or not string.match(id, "^%w+$") then return nil end
+	local e = entry(load_index(), id)
+	if not e then return nil end
+	local cached = arts[id]
+	if cached and revisions[cached] == (e.rev or 0) then return cached end
 	local ok, a = pcall(function()
-		return tern.json.decode(tern.fs.read(path))
+		local meta = tern.json.decode(tern.fs.read(path(id, false, e.meta)))
+		assert(meta.id == id and meta.src, "invalid review")
+		if not meta.units then meta.units = tern.json.decode(tern.fs.read(path(id, true, e.units))) end
+		assert(type(meta.units) == "table", "invalid snapshot")
+		meta.comments = meta.comments or tern.json.array()
+		for _, c in ipairs(meta.comments) do
+			c.thread = c.thread or tern.json.array()
+			-- Delivery may have succeeded before the VM stopped. A retry must
+			-- be explicit, never an automatic repeat on the next batch tick.
+			if c.state == "queued" or c.state == "filing" then c.state = "uncertain" end
+		end
+		return meta
 	end)
-	if not ok or type(a) ~= "table" then
-		tern.log.warn("annotate: unreadable artifact " .. id)
+	if not ok then
+		tern.log.warn("annotate: unreadable review " .. id .. ": " .. tostring(a))
 		return nil
 	end
-	local upath = ART_DIR .. "/" .. id .. ".units.json"
-	local migrate = false
-	if tern.fs.exists(upath) then
-		local uok, units = pcall(function()
-			return tern.json.decode(tern.fs.read(upath))
-		end)
-		a.units = if uok and type(units) == "table" then units else tern.json.array()
-	elseif a.units then
-		migrate = true -- an artifact written before units moved to their own file
-	end
-	a.units = a.units or tern.json.array()
-	a.comments = a.comments or tern.json.array()
-	for _, c in ipairs(a.comments) do
-		c.thread = c.thread or tern.json.array()
-	end
-	arts[id] = a
-	if migrate then
-		dirty[id] = { units = true }
-		schedule_flush()
-	end
+	cache(a, e.rev or 0)
 	return a
 end
 
 local function sorted_index()
-	local list = {}
-	for _, e in ipairs(load_index()) do
-		table.insert(list, e)
-	end
-	table.sort(list, function(x, y)
-		return (x.ts or 0) > (y.ts or 0)
-	end)
-	return list
-end
-
-local function remember(a)
-	arts[a.id] = a
-end
-
--- Forgets a review: its cache entry, its files and its index entry.
-local function drop(id)
-	arts[id] = nil
-	dirty[id] = nil
-	pcall(tern.fs.remove, ART_DIR .. "/" .. id .. ".json")
-	pcall(tern.fs.remove, ART_DIR .. "/" .. id .. ".units.json")
 	local idx = load_index()
-	for i, e in ipairs(idx) do
-		if e.id == id then
-			table.remove(idx, i)
-			break
-		end
-	end
-	index_dirty = true
-	schedule_flush()
+	table.sort(idx, function(x, y) return (x.ts or 0) > (y.ts or 0) end)
+	return idx
 end
 
-return {
-	load_index = load_index,
-	touch = touch,
-	load = load,
-	sorted_index = sorted_index,
-	remember = remember,
-	drop = drop,
-}
+local function drop(id)
+	local idx = load_index()
+	local e, i = entry(idx, id)
+	if not e then return end
+	table.remove(idx, i)
+	tern.kv.set("index", idx)
+	arts[id] = nil
+	for slot = 0, 1 do
+		pcall(tern.fs.remove, path(id, false, slot))
+		pcall(tern.fs.remove, path(id, true, slot))
+	end
+end
+
+return { load_index = load_index, touch = touch, load = load, sorted_index = sorted_index,
+	remember = remember, current = current, drop = drop }

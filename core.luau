@@ -1,6 +1,4 @@
 -- Pure logic for the annotate plugin: no Tern APIs, so it can be tested alone.
--- Written in the subset common to Lua 5.4 and Luau (no type annotations, no
--- compound assignment, no if-expressions).
 --
 -- An artifact is a frozen snapshot of some block, split into units, plus the
 -- comments made on it:
@@ -9,7 +7,8 @@
 --     mode = "manual" | "immediate" | "batch", target?, activity }
 -- Comment kinds: edit (sent to an agent), question (answered by a side agent),
 -- note (private), todo (becomes a board card).
--- Comment states: open, asking, answered, sent, applied, resolved, filed.
+-- Open edits are drafts; queued is written before submission. Never infer
+-- completion from a changed source. See actions and events for transitions.
 
 local core = {}
 
@@ -37,9 +36,29 @@ function core.b36(n)
 end
 
 function core.trim(s)
-	local t = string.gsub(s, "^%s+", "")
-	t = string.gsub(t, "%s+$", "")
-	return t
+	local first = string.find(s, "%S")
+	if not first then return "" end
+	local last = #s
+	while last > first and string.match(s, "^%s", last) do last -= 1 end
+	return string.sub(s, first, last)
+end
+
+-- Byte caps are also boundaries for JSON and canvas strings.
+function core.clip(s, n)
+	if #s <= n then return s end
+	return string.sub(s, 1, (utf8.offset(s, 0, n + 1) or n + 1) - 1)
+end
+
+function core.clean(text)
+	if string.find(text, "\r", 1, true) then
+		text = string.gsub(text, "\r\n?", "\n")
+	end
+	if string.find(text, "\27", 1, true) then
+		text = string.gsub(text, "\27%][^\7\27]*\7", "")
+		text = string.gsub(text, "\27%][^\7\27]*\27\\", "")
+		text = string.gsub(text, "\27%[[0-?]*[ -/]*[@-~]", "")
+	end
+	return text
 end
 
 function core.norm(s)
@@ -51,7 +70,7 @@ function core.quote(text, n)
 	n = n or 160
 	local q = core.norm(text)
 	if #q > n then
-		q = string.sub(q, 1, n) .. "…"
+		q = core.clip(q, n) .. "…"
 	end
 	return q
 end
@@ -61,74 +80,101 @@ local function unquote(q)
 end
 core.unquote = unquote
 
--- Splits text into units: paragraphs (blank-line separated, fenced code kept
--- together) cut to at most `max_lines` lines. Unit ids hash the normalised text,
--- with a counter for repeats, so a unit keeps its id while its text and its
--- repeat order are unchanged, wherever it moves.
---
--- `work` is a list of { text, role?, msg? } (a document is one item, a chat one
--- per message). Returns a stepper: each call `step(n)` handles up to `n` lines
--- and returns the unit list once everything is split, else nil. Window hooks have
--- a 50 ms budget, so callers run it in short slices.
+-- Line budget includes blank lines. Keep structural units intact even when
+-- longer than max_lines; ordinary prose is flushed as we go.
 function core.unit_stepper(work, opts)
-	opts = opts or {}
-	local max_lines = opts.max_lines or 12
+	local max_lines = (opts and opts.max_lines) or 12
 	local seen, units = {}, {}
-	local wi = 0
-	local iter, cur, fence, role, msg = nil, {}, false, nil, nil
-
-	local function add(chunk)
-		local t = core.trim(chunk)
-		if t == "" then
-			return
-		end
-		local h = core.hash(core.norm(t))
-		seen[h] = (seen[h] or 0) + 1
-		local id = core.b36(h)
-		if seen[h] > 1 then
-			id = id .. "." .. seen[h]
-		end
-		table.insert(units, { id = id, text = t, role = role, msg = msg })
-	end
+	local wi, pos, text, w = 0, 1, nil, nil
+	local cur, kind, fence, blanks = {}, nil, nil, 0
 
 	local function flush()
-		local i = 1
-		while i <= #cur do
-			local j = math.min(i + max_lines - 1, #cur)
-			add(table.concat(cur, "\n", i, j))
-			i = j + 1
+		if #cur == 0 then return end
+		local t = table.concat(cur, "\n")
+		local h = core.hash(core.norm(t))
+		local count = (seen[h] or 0) + 1
+		seen[h] = count
+		local id = core.b36(h)
+		if count > 1 then id ..= "." .. count end
+		table.insert(units, { id = id, text = t, role = w.role, msg = w.msg, kind = kind })
+		table.clear(cur)
+		kind, fence, blanks = nil, nil, 0
+	end
+
+	local function push(line)
+		if fence then
+			table.insert(cur, line)
+			local close = string.match(line, "^%s*([`~]+)%s*$")
+			if close and #close >= #fence and not string.find(close, "[^" .. string.sub(fence, 1, 1) .. "]") then flush() end
+			return
 		end
-		cur = {}
+		if line == "" then
+			if kind == "table" or kind == "stack_trace" then blanks += 1 else flush() end
+			return
+		end
+		-- Plain prose needs no Markdown tokenization.
+		if (not kind or kind == "paragraph") and not w.terminal and string.match(line, "^%a")
+			and not string.find(line, "[|:]") and not string.match(line, "^Traceback") and not string.match(line, "^at%s") then
+			if #cur >= max_lines then flush() end
+			kind = "paragraph"
+			table.insert(cur, line)
+			return
+		end
+		local run = string.match(line, "^%s*(```+)") or string.match(line, "^%s*(~~~+)")
+		if run then
+			flush()
+			kind, fence = "code_fence", run
+		elseif not string.find(line, "%S") then
+			if kind == "table" or kind == "stack_trace" then blanks += 1 else flush() end
+			return
+		else
+			local nextKind = "paragraph"
+			if string.match(line, "^%s*|") or string.match(line, "|.*|") or string.match(line, "%s|%s")
+				or string.find(line, "-|-", 1, true) then
+				nextKind = "table"
+			elseif string.match(line, "^%s*Traceback") or string.match(line, "^%s*at%s+")
+				or string.match(line, "^%s*Caused by:") or string.match(line, "^%s*stack traceback:")
+				or string.match(line, "^%s*[%w_.]+Error:") or string.match(line, "^%s*[%w_.]+Exception:")
+				or (kind == "stack_trace" and (blanks == 0 or string.match(line, "^%s") or string.match(line, "^During handling"))) then
+				nextKind = "stack_trace"
+			elseif string.match(line, "^%s*[-*+]%s") or string.match(line, "^%s*%d+[.)]%s") then
+				flush()
+				nextKind = "list_item"
+			elseif kind == "list_item" and string.match(line, "^%s") then
+				nextKind = kind
+			elseif w.terminal then
+				if string.match(line, "^%s*[$#>]%s") or string.match(line, "^PS .->%s") then flush() end
+				nextKind = "terminal_cmd"
+			end
+			if nextKind ~= kind or (#cur >= max_lines and (kind == "paragraph" or kind == "terminal_cmd")) then flush() end
+			kind = nextKind
+			if blanks > 0 then
+				line = string.rep("\n", blanks) .. line
+				blanks = 0
+			end
+		end
+		table.insert(cur, line)
 	end
 
 	return function(budget)
 		local n = 0
 		while n < budget do
-			if iter == nil then
-				wi = wi + 1
-				local w = work[wi]
-				if w == nil then
-					return units
-				end
-				role, msg = w.role, w.msg
-				cur, fence = {}, false
-				iter = string.gmatch((w.text or "") .. "\n", "(.-)\r?\n")
+			if not text then
+				wi += 1
+				w = work[wi]
+				if not w then return units end
+				text, pos = core.clean(w.text or ""), 1
 			end
-			local line = iter()
-			if line == nil then
-				flush()
-				iter = nil
+			local e = string.find(text, "\n", pos, true)
+			if e then
+				push(string.sub(text, pos, e - 1))
+				pos = e + 1
 			else
-				if string.match(line, "^%s*```") or string.match(line, "^%s*~~~") then
-					fence = not fence
-					table.insert(cur, line)
-				elseif not fence and string.match(line, "^%s*$") then
-					flush()
-				else
-					table.insert(cur, line)
-				end
-				n = n + 1
+				if pos <= #text then push(string.sub(text, pos)) end
+				flush()
+				text = nil
 			end
+			n += 1
 		end
 		return nil
 	end
@@ -136,7 +182,7 @@ end
 
 function core.split_units(text, opts)
 	opts = opts or {}
-	return core.unit_stepper({ { text = text, role = opts.role, msg = opts.msg } }, opts)(math.huge)
+	return core.unit_stepper({ { text = text, role = opts.role, msg = opts.msg, terminal = opts.terminal } }, opts)(math.huge)
 end
 
 -- Units of a chat transcript; each unit remembers its message number and role.
@@ -148,13 +194,41 @@ function core.units_from_messages(msgs)
 	return core.unit_stepper(work)(math.huge)
 end
 
-function core.unit_by_id(a, id)
-	for i, u in ipairs(a.units) do
-		if u.id == id then
-			return u, i
-		end
+-- Snapshot arrays are immutable except when appending a pasted selection.
+local indexes = setmetatable({}, { __mode = "k" })
+function core.positions(units)
+	local index = indexes[units]
+	if not index then
+		index = { [0] = 0 }
+		indexes[units] = index
 	end
-	return nil, nil
+	for i = index[0] + 1, #units do index[units[i].id] = i end
+	index[0] = #units
+	return index
+end
+
+function core.unit_by_id(a, id)
+	local i = core.positions(a.units)[id]
+	return a.units[i], i
+end
+
+local function context(text, left)
+	local at = utf8.offset(text, if left then -32 else 33)
+	if not at then return text end
+	return if left then string.sub(text, at) else string.sub(text, 1, at - 1)
+end
+
+function core.anchor(units, i, exact)
+	local u = units[i]
+	local start, finish = string.find(u.text, exact, 1, true)
+	local prev = if i > 1 then units[i - 1].text else ""
+	local nextText = if i < #units then units[i + 1].text else ""
+	return {
+		hash = string.match(u.id, "^[^.]+"), kind = u.kind or "paragraph", role = u.role,
+		prefix = context(if start and start > 1 then string.sub(u.text, 1, start - 1) else prev, true),
+		suffix = context(if finish and finish < #u.text then string.sub(u.text, finish + 1) else nextText, false),
+		exact = exact, selection = exact ~= u.text,
+	}
 end
 
 function core.new_artifact(id, title, src, units, now)
@@ -172,8 +246,10 @@ end
 
 -- `quote` (optional) is the exact passage commented on, when narrower than the unit.
 function core.new_comment(a, kind, text, unit, now, quote)
+	a.serial = (a.serial or #a.comments) + 1
 	local c = {
-		id = "c" .. core.b36(core.hash(a.id .. ":" .. now .. ":" .. #a.comments .. ":" .. text)),
+		id = "c" .. core.b36(a.serial) .. "x" .. core.b36(core.hash(a.id .. ":" .. now .. ":" .. text)),
+		anchor = core.anchor(a.units, core.positions(a.units)[unit.id], quote or unit.text),
 		unit = unit.id,
 		quote = core.quote(quote or unit.text),
 		kind = kind,
@@ -203,7 +279,7 @@ end
 function core.pending(a)
 	local out = {}
 	for _, c in ipairs(a.comments) do
-		if c.kind == "edit" and c.state == "open" then
+		if c.kind == "edit" and c.state == "open" and not c.orphaned then
 			table.insert(out, c)
 		end
 	end
@@ -223,7 +299,7 @@ function core.counts(a)
 		elseif c.state == "applied" then
 			n.applied = n.applied + 1
 		end
-		if c.kind == "edit" and c.state == "open" then
+		if c.kind == "edit" and c.state == "open" and not c.orphaned then
 			n.pending = n.pending + 1
 		end
 	end

@@ -11,27 +11,28 @@ local comment_node = nodes.comment_node
 
 local function build_view(a)
 	local n = core.counts(a)
-	local by_unit, orphans = {}, {}
-	local present = {}
-	for _, u in ipairs(a.units) do
-		present[u.id] = true
-	end
+	local by_unit, extra, orphans = {}, {}, {}
+	local positions = core.positions(a.units)
+	local shown = if a.only then {} else a.units
 	for _, c in ipairs(a.comments) do
-		if present[c.unit] then
-			by_unit[c.unit] = by_unit[c.unit] or {}
-			table.insert(by_unit[c.unit], c)
+		local i = positions[c.unit]
+		if i and not c.orphaned then
+			if not by_unit[c.unit] then
+				by_unit[c.unit] = {}
+				if a.only then table.insert(shown, a.units[i]) end
+			end
+			-- Bound even a single heavily discussed unit. Overflow cards
+			-- remain clickable and carry their quote on subsequent pages.
+			if #by_unit[c.unit] < 3 then table.insert(by_unit[c.unit], c)
+			else table.insert(extra, c) end
 		else
 			table.insert(orphans, c)
 		end
 	end
-
-	local shown = {}
-	for i, u in ipairs(a.units) do
-		if not a.only or by_unit[u.id] then
-			table.insert(shown, { u = u, i = i })
-		end
+	if a.only then
+		table.sort(shown, function(x, y) return positions[x.id] < positions[y.id] end)
 	end
-	local pages = math.max(1, math.ceil(#shown / PAGE))
+	local pages = math.max(1, math.ceil((#shown + #extra + #orphans) / PAGE))
 	local page = math.min(math.max(a.page or 1, 1), pages)
 	a.page = page
 
@@ -55,13 +56,13 @@ local function build_view(a)
 			ui.badge(page .. "/" .. pages, "muted"),
 			button("▶", "neutral", "page", a.id .. "|1"),
 		}),
-		ui.rule(""),
+		ui.rule(a.src.fidelity or ""),
 	}
 
 	local body = {}
 	local last_msg = nil
 	for k = (page - 1) * PAGE + 1, math.min(page * PAGE, #shown) do
-		local u = shown[k].u
+		local u = shown[k]
 		if u.msg and u.msg ~= last_msg then
 			last_msg = u.msg
 			table.insert(body, ui.text({ ui.span(if u.role == "user" then "you" else "agent", "accent") }))
@@ -79,25 +80,25 @@ local function build_view(a)
 			table.insert(body, comment_node(a, c))
 		end
 	end
-	if #shown == 0 then
+	if #shown + #orphans == 0 then
 		table.insert(body, ui.text({ ui.span("No paragraphs have comments yet.", "muted") }))
 	end
-	if #orphans > 0 then
-		table.insert(body, ui.rule("detached (their text changed or is gone)"))
-		for _, c in ipairs(orphans) do
+	local function cards(list, offset, label)
+		local first = math.max(1, (page - 1) * PAGE + 1 - offset)
+		local last = math.min(#list, page * PAGE - offset)
+		if first > last then return end
+		table.insert(body, ui.rule(label))
+		for i = first, last do
+			local c = list[i]
 			table.insert(body, ui.text({ ui.span('"' .. c.quote .. '"', "muted") }))
 			table.insert(body, comment_node(a, c))
 		end
 	end
+	cards(extra, #shown, "additional comments")
+	cards(orphans, #shown + #extra, "detached (their text changed or is gone)")
 
-	local children = {}
-	for _, x in ipairs(head) do
-		table.insert(children, x)
-	end
-	for _, x in ipairs(body) do
-		table.insert(children, x)
-	end
-	return ui.col(children)
+	table.move(body, 1, #body, #head + 1, head)
+	return ui.col(head)
 end
 
 return {

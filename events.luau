@@ -24,29 +24,45 @@ local BATCH_N = 3 -- batch mode: send when this many edits are pending…
 
 local BATCH_IDLE = 120 -- …or after this many seconds without a new comment
 
-local function agent_finished(ev, cx)
-	for _, e in ipairs(load_index()) do
-		if (e.sent or 0) > 0 then
-			local a = load(e.id)
-			if a and a.target == ev.pane then
-				local n = 0
-				for _, c in ipairs(a.comments) do
-					if c.state == "sent" then
-						n += 1
-						c.state = if ev.result == "done" then "applied" else "open"
-					end
-				end
-				if n > 0 then
-					commit(cx, a)
-					if ev.result == "done" then
-						cx:toast("success", n .. " revision" .. (if n == 1 then "" else "s") .. " ready to review", a.title)
-					else
-						cx:toast("error", "Agent " .. ev.result, n .. " comment(s) are open again")
-					end
-				end
+-- Process at most one candidate review per callback. Iterate a stable
+-- index snapshot, but reload and recheck eligibility before acting.
+local function each_review(cx, eligible, visit)
+	local idx, i = load_index(), 0
+	local function step(cx2)
+		while i < #idx do
+			i += 1
+			local e = idx[i]
+			if eligible(e) then
+				local a = load(e.id)
+				if a then visit(cx2, a) end
+				if i < #idx then tern.timer(1, step) end
+				return
 			end
 		end
 	end
+	step(cx)
+end
+
+local function agent_finished(ev, cx)
+	each_review(cx, function(e)
+		return (e.sent or 0) > 0 and (not e.target or e.target == ev.pane)
+	end, function(cx2, a)
+		local n = 0
+		for _, c in ipairs(a.comments) do
+			if c.state == "sent" and (c.pane or a.target) == ev.pane then
+				n += 1
+				c.state = if ev.result == "done" then "applied" else "failed"
+			end
+		end
+		if n > 0 and commit(cx2, a) then
+			if ev.result == "done" then
+				cx2:toast("success", n .. " edits ready for review", a.title)
+				if a.mode == "immediate" and core.counts(a).pending > 0 then send_pending(cx2, a, true) end
+			else
+				cx2:toast("error", "Agent " .. ev.result, "Click failed edits to retry.")
+			end
+		end
+	end)
 end
 
 local function canvas_action(ev, cx)
@@ -93,13 +109,13 @@ local function canvas_action(ev, cx)
 	elseif ev.act == "only" then
 		a.only = not a.only
 		a.page = 1
-		commit(cx, a)
+		panel.redraw(cx, a)
 	elseif ev.act == "md" then
 		cx:copy(prompts.to_markdown(a))
 		cx:toast("success", "Annotations copied as Markdown", a.title)
 	elseif ev.act == "page" then
 		a.page = (a.page or 1) + (tonumber(rest) or 0)
-		commit(cx, a)
+		panel.redraw(cx, a)
 	else
 		return false
 	end
@@ -107,26 +123,25 @@ local function canvas_action(ev, cx)
 end
 
 local function tick(cx)
-	for _, e in ipairs(load_index()) do
-		if e.mode == "batch" and (e.pending or 0) > 0 then
-			local a = load(e.id)
-			if a and (e.pending >= BATCH_N or os.time() - (a.activity or 0) >= BATCH_IDLE) then
-				send_pending(cx, a, true)
-			end
+	each_review(cx, function(e)
+		return e.mode == "batch" and (e.pending or 0) > 0
+			and (e.pending >= BATCH_N or os.time() - (e.ts or 0) >= BATCH_IDLE)
+	end, function(cx2, a)
+		if a.mode == "batch" and (core.counts(a).pending >= BATCH_N or os.time() - a.activity >= BATCH_IDLE) then
+			send_pending(cx2, a, true)
 		end
-	end
+	end)
 end
 
 local function answer(review, comment, text, cx)
 	local a = load(review or "")
 	local c = a and core.find_comment(a, comment or "")
-	if not c or type(text) ~= "string" or text == "" then
+	if not c or c.kind ~= "question" or c.state ~= "asking" or type(text) ~= "string" or text == "" then
 		return false
 	end
 	core.reply(c, "carly", text, os.time())
 	c.state = "answered"
-	commit(cx, a)
-	return true
+	return commit(cx, a)
 end
 
 local function annotations()

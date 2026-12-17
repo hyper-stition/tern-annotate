@@ -49,10 +49,12 @@ end
 
 -- The page title, or nil.
 function html.title(s)
-	local t = string.match(s, "<[tT][iI][tT][lL][eE][^>]*>(.-)</[tT][iI][tT][lL][eE]>")
-	if not t then
-		return nil
-	end
+	local lower = string.lower(string.sub(s, 1, 32768))
+	local _, start = string.find(lower, "<title[^>]*>")
+	if not start then return nil end
+	local stop = string.find(lower, "</title>", start + 1, true)
+	if not stop then return nil end
+	local t = string.sub(s, start + 1, stop - 1)
 	t = string.gsub(t, "%s+", " ")
 	t = string.gsub(t, "^ ", "")
 	t = string.gsub(t, " $", "")
@@ -121,7 +123,7 @@ local function entity(e)
 		else
 			n = tonumber(body)
 		end
-		if n and n > 0 and n < 0x110000 then
+		if n and n > 0 and n < 0x110000 and n % 1 == 0 and (n < 0xd800 or n > 0xdfff) then
 			return utf8.char(n)
 		end
 		return "&" .. e .. ";"
@@ -133,13 +135,13 @@ end
 -- boundaries as blank lines, other tags dropped, entities decoded.
 function html.to_text(s)
 	s = string.gsub(s, "[\r\n\t]+", " ")
-	s = string.gsub(s, "<![%a][^>]*>", "")
-	s = string.gsub(s, "<(/?)(%a[%w]*)[^>]*>", function(slash, name)
+	s = string.gsub(s, "<![%a][^<>]*>", "")
+	s = string.gsub(s, "<(/?)(%a[%w]*)%f[^%w][^<>]*>", function(slash, name)
 		name = string.lower(name)
 		local h = string.match(name, "^h([1-6])$")
 		if h then
 			if slash == "" then
-				return "\n\n" .. string.rep("#", math.min(tonumber(h), 4)) .. " "
+				return "\n\n" .. string.rep("#", math.min(tonumber(h) :: number, 4)) .. " "
 			end
 			return "\n\n"
 		end

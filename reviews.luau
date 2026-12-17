@@ -1,141 +1,141 @@
--- Reviews of blocks: open, refresh, choose.
 local core = require("./core")
 local anchor = require("./anchor")
 local store = require("./store")
-local load = store.load
-local sorted_index = store.sorted_index
-local remember = store.remember
 local panel = require("./panel")
-local commit = panel.commit
 local sources = require("./sources")
-local src_of = sources.src_of
-local fetch = sources.fetch
 
-local function refresh(cx, a, quiet)
-	fetch(cx, a.src, function(units, err, cx2)
-		if not units then
-			if not quiet then
-				cx2:toast("error", "Cannot refresh", err)
-			end
+-- Only the latest capture of a pane may publish. A continuation always uses
+-- the cx it received, never the one that started the fetch.
+local active = {}
+local function capture(cx, src, a, cb, lenient)
+	local pane = src.pane
+	active[pane] = src
+	if a then src.digest = a.src.digest end
+	local function valid(cx2)
+		if active[pane] ~= src then return false end
+		if (a and not store.current(a)) or not sources.same_source(src, sources.src_of(cx2, pane)) then
+			active[pane] = nil
+			cx2:toast("error", "Source changed during capture", "The previous snapshot was kept.")
+			return false
+		end
+		return true
+	end
+	sources.fetch(cx, src, function(units, err, cx2, unchanged)
+		if not valid(cx2) then return end
+		if unchanged then
+			active[pane] = nil
+			cb(cx2, a, "Source unchanged")
 			return
 		end
-		local st = anchor.reanchor(a, units)
-		commit(cx2, a, true)
-		if not quiet then
-			cx2:toast(
-				"info",
-				"Refreshed",
-				string.format("%d kept, %d moved, %d applied, %d detached", st.kept, st.moved, st.applied, st.orphaned)
-			)
+		if not units then
+			active[pane] = nil
+			if not lenient then
+				cx2:toast("error", "Nothing to annotate", err)
+				return
+			end
+			if a then
+				cb(cx2, a)
+				return
+			end
+			src.fidelity, src.digest = "selection only", nil
+			units = tern.json.array()
 		end
+		if not a then
+			local title = src.title or ("block " .. pane)
+			local id = string.sub(tern.sha256(table.concat({src.host, src.session, pane, tern.now(), title}, ":")), 1, 20)
+			a = core.new_artifact(id, title, src, tern.json.array(units), os.time())
+			a.comments = tern.json.array()
+			store.remember(a)
+			if src.kind == "agent" or src.kind == "terminal" then a.page = #units end
+			active[pane] = nil
+			if panel.save(cx2, a, true) then cb(cx2, a) end
+			return
+		end
+		local deadline, count = 0, #a.comments
+		local function checkpoint()
+			if tern.now() >= deadline then coroutine.yield() end
+		end
+		local task = coroutine.create(function() return anchor.reanchor(a, units, checkpoint) end)
+		local function advance(cx3)
+			if not valid(cx3) then return end
+			if #a.comments ~= count then
+				active[pane] = nil
+				cx3:toast("info", "Comments changed; refresh again")
+				return
+			end
+			deadline = tern.now() + 7
+			local ok, stats = coroutine.resume(task)
+			if not ok then
+				active[pane] = nil
+				error(stats)
+			end
+			if not stats then
+				tern.timer(1, advance)
+				return
+			end
+			active[pane] = nil
+			a.src, a.title = src, src.title or a.title
+			if panel.commit(cx3, a, true) then
+				cb(cx3, a, string.format("%d kept, %d moved, %d detached", stats.kept, stats.moved, stats.orphaned))
+			end
+		end
+		advance(cx2)
 	end)
+end
+
+local function refresh(cx, a)
+	local src = sources.src_of(cx, a.src.pane)
+	local old = a.src
+	local legacy = not old.host and src.host == "local" and old.kind == src.kind and old.path == src.path
+	if not legacy and not sources.same_source(old, src) then
+		cx:toast("error", "Original block unavailable", "Return to its host, session and source. The snapshot was kept.")
+		return
+	end
+	capture(cx, src, a, function(cx2, _, detail) cx2:toast("info", "Refreshed", detail) end)
 end
 
 local function pick_artifact(cx, placeholder, cb)
 	local items = {}
-	for _, e in ipairs(sorted_index()) do
+	for _, e in ipairs(store.sorted_index()) do
 		table.insert(items, {
 			label = e.title,
-			detail = string.format("%d pending · %d sent · %d to review", e.pending or 0, e.sent or 0, e.applied or 0),
+			detail = string.format("%s · %d pending · %d sent · %d to review", e.host or "legacy", e.pending or 0, e.sent or 0, e.applied or 0),
 			id = e.id,
 		})
 	end
-	if #items == 0 then
-		cx:toast("info", "No annotation reviews yet", "Use “Annotate this block” first.")
-		return
+	local function open(item, _, cx2)
+		if not item then return end
+		local a = store.load(item.id)
+		if a then cb(cx2, a) else cx2:toast("error", "Cannot read this review", "See the plugin log.") end
 	end
-	if #items == 1 then
-		local a = load(items[1].id)
-		if a then
-			cb(cx, a)
-		end
-		return
-	end
-	cx:pick({ items = items, placeholder = placeholder, action = "open" }):next(function(item, _e, cx2)
-		local a = item and load(item.id)
-		if a then
-			cb(cx2, a)
-		end
-	end)
+	if #items == 0 then cx:toast("info", "No annotation reviews yet", "Use Annotate this block first.")
+	elseif #items == 1 then open(items[1], nil, cx)
+	else cx:pick({ items = items, placeholder = placeholder, action = "open" }):next(open) end
 end
 
--- The review of block `pane`: reuse the newest one (refreshed against the block's
--- current text) or snapshot the block into a new one. cb(cx, a).
--- `lenient`: carry on with no units when the block can't be read (the copied-text
--- command still has the copied text).
 local function open_source(cx, pane, cb, lenient)
-	local src = src_of(cx, pane)
-	local existing = nil
-	for _, e in ipairs(sorted_index()) do
-		if e.src_pane == pane and e.src_kind == src.kind then
-			existing = load(e.id)
-			if existing then
-				break
-			end
-		end
-	end
-	fetch(cx, src, function(units, err, cx2)
-		if not units or #units == 0 then
-			if not lenient then
-				cx2:toast("error", "Nothing to annotate", err or "the block has no text")
+	local src = sources.src_of(cx, pane)
+	local existing
+	for _, e in ipairs(store.sorted_index()) do
+		if e.src_pane == pane and e.src_kind == src.kind and e.host == src.host and e.session == src.session and e.path == src.path then
+			existing = store.load(e.id)
+			if not existing then
+				cx:toast("error", "Cannot read the previous review")
 				return
 			end
-			cx2:toast("info", "Couldn't read the whole block", err or "its text is empty")
-			units = tern.json.array()
+			break
 		end
-		local t0 = tern.now()
-		local a = existing
-		local changed = true
-		if a then
-			-- The snapshot file only needs rewriting when the unit list differs.
-			if #units == 0 then
-				changed = false
-			else
-				changed = #a.units ~= #units
-				for i = 1, #units do
-					if changed then
-						break
-					end
-					changed = a.units[i].id ~= units[i].id
-				end
-				anchor.reanchor(a, units)
-			end
-			a.src.title = src.title or a.src.title
-		else
-			local now = os.time()
-			local title = src.title or ("block " .. pane)
-			a = core.new_artifact(core.b36(core.hash(title .. ":" .. now .. ":" .. pane)), title, src, units, now)
-			a.comments = tern.json.array()
-			remember(a)
-			-- Chats and terminals grow at the end: open on the newest page.
-			if src.kind == "agent" or src.kind == "terminal" then
-				a.page = 1000000
-			end
-		end
-		a.units = tern.json.array(a.units)
-		commit(cx2, a, changed)
-		local dt = tern.now() - t0
-		if dt > 30 then
-			tern.log.warn(string.format("annotate: open_source took %.0f ms (%d units)", dt, #a.units))
-		end
-		cb(cx2, a)
-	end)
+	end
+	capture(cx, src, existing, cb, lenient)
 end
 
--- The review a focused block is, when that block is one of this plugin's panels.
 local function review_of_canvas(cx, pane)
-	for _, c in ipairs(cx.canvas:list()) do
-		if c.pane == pane and c.owner == tern.plugin.id then
-			local aid = string.match(c.about or "", "annotate:(%w+)%.")
-			return aid and load(aid) or nil
-		end
+	local ok, c = pcall(function() return cx.canvas:get(pane) end)
+	if ok and c and c.owner == tern.plugin.id then
+		local id = string.match(c.about or "", "annotate:(%w+)%.")
+		return id and store.load(id)
 	end
 	return nil
 end
 
-return {
-	refresh = refresh,
-	pick_artifact = pick_artifact,
-	open_source = open_source,
-	review_of_canvas = review_of_canvas,
-}
+return { refresh = refresh, pick_artifact = pick_artifact, open_source = open_source, review_of_canvas = review_of_canvas }

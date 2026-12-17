@@ -1,4 +1,5 @@
 -- Node builders and labels for the review panel.
+local core = require("./core")
 local ui = tern.ui
 
 local PAGE = 20 -- units per page of the review panel
@@ -21,16 +22,16 @@ local MENU_KIND = { request_edit = "edit", ask_question = "question", add_note =
 
 -- The unit a clicked node shows: node ids end with ".u<unit id>" (the node's key).
 local function unit_of_node(a, node)
-	for _, u in ipairs(a.units) do
-		if string.sub(node, -(#u.id + 2)) == ".u" .. u.id then
-			return u
-		end
-	end
-	return nil
+	local id = string.match(node, "%.u([%w.]+)$")
+	return id and core.unit_by_id(a, id)
 end
 
 local STATE_TONE = {
 	open = "neutral",
+	failed = "error",
+	uncertain = "warning",
+	filing = "pending",
+	queued = "pending",
 	asking = "pending",
 	answered = "info",
 	sent = "warning",
@@ -62,7 +63,7 @@ end
 local function unit_text_node(a, u)
 	local t = u.text
 	if #t > SHOW_CHARS then
-		t = string.sub(t, 1, SHOW_CHARS) .. "…"
+		t = core.clip(t, SHOW_CHARS) .. "…"
 	end
 	if a.src and (a.src.kind == "agent" or a.src.kind == "file") then
 		return ui.md(t)
@@ -76,12 +77,15 @@ local function comment_node(a, c)
 		ui.row({
 			ui.badge(KIND_LABEL[c.kind] or c.kind, KIND_TONE[c.kind] or "neutral"),
 			ui.badge(c.state, STATE_TONE[c.state] or "neutral"),
-			ui.text({ ui.span(first, if c.state == "resolved" then "muted" else "strong") }),
+			ui.text({ ui.span(core.clip(first, SHOW_CHARS), if c.state == "resolved" then "muted" else "strong") }),
 		}),
 	}
-	for i = 2, #c.thread do
+	if #c.thread > 5 then
+		table.insert(rows, ui.text({ ui.span("Earlier replies in Copy MD", "muted") }))
+	end
+	for i = math.max(2, #c.thread - 3), #c.thread do
 		local m = c.thread[i]
-		table.insert(rows, ui.text({ ui.span("  ↳ " .. m.who .. ": ", "muted"), ui.span(m.text) }))
+		table.insert(rows, ui.text({ ui.span("  ↳ " .. m.who .. ": ", "muted"), ui.span(core.clip(m.text, SHOW_CHARS)) }))
 	end
 	return act(mark(ui.col(rows), { key = "c" .. c.id }), "cm", a.id .. "|" .. c.id)
 end
