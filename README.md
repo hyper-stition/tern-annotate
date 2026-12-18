@@ -6,7 +6,7 @@ Comment on a snapshot of any Tern block (an agent's reply, a file, a web page, a
 
 ## Why
 
-Agents produce a lot of text, and most of it is not mine to rewrite wholesale: a paragraph is wrong, a claim needs a source, a sentence is outside my preferences. The usual loop is to retype a new prompt that quotes the passage. Annotate lets me read, leave anchored comments (edit / question / note / to-do) as I go, and send them as one batch, without losing my place or producing yet another document in the folder.
+Agents produce a lot of text, and sometimes I just want to edit a few things: a paragraph that is wrong, a claim which needs a source, or a sentence that's outside my preferences. The usual loop is to retype a new prompt that quotes the passage. Annotate lets me read, leave anchored comments (edit / question / note / to-do) as I go, and send them as one batch, without losing my place or producing yet another document in the folder.
 
 ## Install
 
